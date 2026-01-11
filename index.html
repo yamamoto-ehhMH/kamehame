@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Kamehameha & Death Ball Mastery</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;900&display=swap" rel="stylesheet">
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; color: white; font-family: 'Orbitron', sans-serif; }
+        canvas { transform: scaleX(-1); }
+        .loading-screen {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.95); display: flex; flex-direction: column;
+            justify-content: center; align-items: center; z-index: 50;
+        }
+        input[type=range] { cursor: pointer; accent-color: #60a5fa; }
+        .mode-btn { transition: all 0.3s ease; }
+        .mode-btn.active { box-shadow: 0 0 15px currentColor; border-color: currentColor; }
+        
+        #vignette {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; z-index: 5;
+            background: radial-gradient(circle, transparent 40%, rgba(185, 28, 28, 0) 100%);
+            transition: background 0.1s ease;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="vignette"></div>
+
+    <div id="loading" class="loading-screen">
+        <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-blue-500 mb-4"></div>
+        <p class="text-lg text-blue-400 font-bold">エネルギーを練り上げています...</p>
+    </div>
+
+    <div class="fixed top-4 left-4 z-10 bg-black/70 p-5 rounded-xl backdrop-blur-lg border border-white/10 shadow-2xl w-80">
+        <div class="flex justify-between items-center mb-4">
+            <h1 id="app_title" class="text-xl font-black tracking-widest text-blue-400 italic">KAMEHAMEHA</h1>
+            <div class="flex gap-2">
+                <button onclick="setMode('kame')" id="btn_kame" class="mode-btn active px-2 py-1 text-[10px] border border-blue-500 text-blue-400 rounded">KAME</button>
+                <button onclick="setMode('death')" id="btn_death" class="mode-btn px-2 py-1 text-[10px] border border-red-900 text-red-700 rounded">DEATH</button>
+            </div>
+        </div>
+
+        <div id="guide_text" class="text-[11px] opacity-80 space-y-1 mb-4">
+            <p>1. 両手を近づけて体の横で溜める</p>
+            <p>2. 手を離し、手のひらを突き出してビーム！</p>
+        </div>
+        
+        <div class="space-y-3">
+            <div class="flex justify-between items-center text-[10px] text-blue-400">
+                <span>MAX ENERGY LIMIT</span>
+                <span id="max_value_display" class="font-bold text-white">1000</span>
+            </div>
+            <input type="range" id="max_energy_slider" min="100" max="1000" value="1000" class="w-full h-1 bg-gray-800 rounded-lg appearance-none">
+            
+            <div id="charge_container" class="h-3 w-full bg-black/50 rounded-full border border-white/10 overflow-hidden relative mt-2">
+                <div id="charge_bar" class="h-full bg-gradient-to-r from-blue-600 via-cyan-400 to-white shadow-[0_0_15px_#60a5fa] transition-all duration-100" style="width: 0%"></div>
+            </div>
+            <div class="flex justify-between text-[9px] opacity-50 italic">
+                <span id="current_energy_display">0.0</span>
+                <span>UNIT: KILIPOWER</span>
+            </div>
+        </div>
+        <p class="text-[8px] mt-4 opacity-40 text-center">※ボタンクリックでサウンドが有効になります</p>
+    </div>
+
+    <video id="input_video" class="hidden"></video>
+    <canvas id="output_canvas"></canvas>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const loadingScreen = document.getElementById('loading');
+        const chargeBar = document.getElementById('charge_bar');
+        const maxSlider = document.getElementById('max_energy_slider');
+        const maxValueDisplay = document.getElementById('max_value_display');
+        const currentEnergyDisplay = document.getElementById('current_energy_display');
+        const appTitle = document.getElementById('app_title');
+        const guideText = document.getElementById('guide_text');
+        const vignette = document.getElementById('vignette');
+
+        // Audio System
+        let audioCtx = null;
+        let chargeOsc = null;
+        let chargeGain = null;
+
+        function initAudio() {
+            if (audioCtx) return;
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            
+            // Setup persistent charge oscillator
+            chargeOsc = audioCtx.createOscillator();
+            chargeGain = audioCtx.createGain();
+            chargeOsc.type = 'sawtooth';
+            chargeOsc.frequency.setValueAtTime(50, audioCtx.currentTime);
+            chargeGain.gain.setValueAtTime(0, audioCtx.currentTime);
+            
+            // Filter for a more "energy" feel
+            const filter = audioCtx.createBiquadFilter();
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(400, audioCtx.currentTime);
+            
+            chargeOsc.connect(filter);
+            filter.connect(chargeGain);
+            chargeGain.connect(audioCtx.destination);
+            chargeOsc.start();
+        }
+
+        function playFireSound(type) {
+            if (!audioCtx) return;
+            const osc = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            osc.type = 'triangle';
+            
+            if (type === 'death') {
+                osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 1.5);
+                g.gain.setValueAtTime(0.5, audioCtx.currentTime);
+                g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 1.5);
+            } else {
+                osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.5);
+                g.gain.setValueAtTime(0.3, audioCtx.currentTime);
+                g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+            }
+            
+            osc.connect(g);
+            g.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 1.5);
+        }
+
+        function updateChargeSound(level, max) {
+            if (!audioCtx || !chargeGain) return;
+            const ratio = level / max;
+            if (level > 0) {
+                chargeGain.gain.setTargetAtTime(ratio * 0.2, audioCtx.currentTime, 0.1);
+                chargeOsc.frequency.setTargetAtTime(50 + (ratio * 150), audioCtx.currentTime, 0.1);
+            } else {
+                chargeGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.1);
+            }
+        }
+
+        let particles = [];
+        let projectiles = []; 
+        let chargeLevel = 0; 
+        let maxEnergy = 1000;
+        let currentMode = 'kame';
+        let canChargeDeathBall = true;
+        let screenShake = 0;
+
+        function setMode(mode) {
+            initAudio(); // Initialize audio context on user interaction
+            currentMode = mode;
+            chargeLevel = 0;
+            canChargeDeathBall = true;
+            const isKame = mode === 'kame';
+            appTitle.innerText = isKame ? 'KAMEHAMEHA' : 'DEATH BALL';
+            appTitle.style.color = isKame ? '#60a5fa' : '#b91c1c';
+            guideText.innerHTML = isKame 
+                ? '<p>1. 両手を近づけて体の横で溜める</p><p>2. 手を離し、手のひらを突き出してビーム！</p>'
+                : '<p>1. 人差し指を立ててエネルギーを集中</p><p>2. 指を正面(カメラ)へ突き出してデスボール射出！</p>';
+            
+            document.getElementById('btn_kame').className = `mode-btn px-2 py-1 text-[10px] border rounded ${isKame ? 'active border-blue-500 text-blue-400' : 'border-gray-600 text-gray-500'}`;
+            document.getElementById('btn_death').className = `mode-btn px-2 py-1 text-[10px] border rounded ${!isKame ? 'active border-red-600 text-red-500' : 'border-gray-600 text-gray-500'}`;
+            
+            chargeBar.style.background = isKame 
+                ? 'linear-gradient(to right, #2563eb, #22d3ee, #ffffff)' 
+                : 'linear-gradient(to right, #450a0a, #b91c1c, #000000)';
+            chargeBar.style.boxShadow = isKame ? '0 0 15px #60a5fa' : '0 0 15px #ef4444';
+        }
+
+        maxSlider.addEventListener('input', (e) => {
+            maxEnergy = parseInt(e.target.value);
+            maxValueDisplay.innerText = maxEnergy;
+            if (chargeLevel > maxEnergy) chargeLevel = maxEnergy;
+            updateUI();
+        });
+
+        class Particle {
+            constructor(x, y, color, speedScale = 1, lifeDecay = 0.03) {
+                this.x = x; this.y = y;
+                this.size = Math.random() * 6 + 2;
+                this.speedX = (Math.random() * 10 - 5) * speedScale;
+                this.speedY = (Math.random() * 10 - 5) * speedScale;
+                this.color = color;
+                this.life = 1.0;
+                this.decay = lifeDecay;
+            }
+            update() { this.x += this.speedX; this.y += this.speedY; this.life -= this.decay; }
+            draw() {
+                canvasCtx.save();
+                canvasCtx.fillStyle = this.color;
+                canvasCtx.globalAlpha = this.life;
+                canvasCtx.beginPath();
+                canvasCtx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+                canvasCtx.fill();
+                canvasCtx.restore();
+            }
+        }
+
+        class DeathBall {
+            constructor(x, y, size) {
+                this.x = x; this.y = y;
+                this.size = size;
+                this.life = 1.0;
+                this.speedMultiplier = 1.0;
+            }
+            update() {
+                this.speedMultiplier *= 1.1; 
+                this.size += (10 * this.speedMultiplier); 
+                this.life -= 0.015;
+            }
+            draw() {
+                drawEnergyBall(this.x, this.y, this.size, true, this.life);
+            }
+        }
+
+        function isHandOpen(landmarks) {
+            const tips = [8, 12, 16, 20];
+            const joints = [6, 10, 14, 18];
+            let extendedCount = 0;
+            for(let i=0; i<4; i++) {
+                if(landmarks[tips[i]].y < landmarks[joints[i]].y) extendedCount++;
+            }
+            return extendedCount >= 3;
+        }
+
+        function isPointing(landmarks) {
+            const indexUp = landmarks[8].y < landmarks[6].y;
+            const middleDown = landmarks[12].y > landmarks[10].y;
+            const ringDown = landmarks[16].y > landmarks[14].y;
+            const pinkyDown = landmarks[20].y > landmarks[18].y;
+            return indexUp && middleDown && ringDown && pinkyDown;
+        }
+
+        function updateUI() {
+            const percentage = (chargeLevel / maxEnergy) * 100;
+            chargeBar.style.width = `${percentage}%`;
+            currentEnergyDisplay.innerText = chargeLevel.toFixed(1);
+            updateChargeSound(chargeLevel, maxEnergy);
+        }
+
+        function triggerImpactEffect() {
+            screenShake = 25;
+            playFireSound('death');
+            vignette.style.background = 'radial-gradient(circle, transparent 20%, rgba(185, 28, 28, 0.8) 100%)';
+            setTimeout(() => {
+                vignette.style.background = 'radial-gradient(circle, transparent 40%, rgba(185, 28, 28, 0) 100%)';
+            }, 200);
+        }
+
+        function handleResults(results) {
+            if (loadingScreen.style.display !== 'none') loadingScreen.style.display = 'none';
+
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            canvasCtx.save();
+            
+            if (screenShake > 0) {
+                const dx = (Math.random() - 0.5) * screenShake;
+                const dy = (Math.random() - 0.5) * screenShake;
+                canvasCtx.translate(dx, dy);
+                screenShake *= 0.9;
+                if (screenShake < 1) screenShake = 0;
+            }
+
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            const hands = results.multiHandLandmarks;
+
+            if (currentMode === 'kame') {
+                handleKameLogic(hands);
+            } else {
+                handleDeathLogic(hands);
+            }
+
+            updateUI();
+            projectiles = projectiles.filter(p => p.life > 0);
+            projectiles.forEach(p => { p.update(); p.draw(); });
+            particles = particles.filter(p => p.life > 0);
+            particles.forEach(p => { p.update(); p.draw(); });
+
+            canvasCtx.restore();
+        }
+
+        function handleKameLogic(hands) {
+            if (hands && hands.length >= 2) {
+                const x1 = hands[0][9].x * canvasElement.width;
+                const y1 = hands[0][9].y * canvasElement.height;
+                const x2 = hands[1][9].x * canvasElement.width;
+                const y2 = hands[1][9].y * canvasElement.height;
+                const midX = (x1 + x2) / 2;
+                const midY = (y1 + y2) / 2;
+                const distance = Math.hypot(x1 - x2, y1 - y2);
+
+                if (distance < 180) {
+                    chargeLevel = Math.min(maxEnergy, chargeLevel + 1.5);
+                    drawEnergyBall(midX, midY, chargeLevel, false);
+                    addParticles(midX, midY, '#87cefa', true);
+                } else if (chargeLevel > (maxEnergy * 0.1) && isHandOpen(hands[0]) && isHandOpen(hands[1])) {
+                    if (chargeLevel > maxEnergy * 0.9 && Math.random() > 0.9) playFireSound('beam');
+                    drawBeam(midX, midY, chargeLevel);
+                    chargeLevel -= 1.5;
+                    if (screenShake < 5) screenShake = 5;
+                } else {
+                    chargeLevel = Math.max(0, chargeLevel - 0.5);
+                }
+            } else {
+                chargeLevel = Math.max(0, chargeLevel - 0.5);
+            }
+        }
+
+        function handleDeathLogic(hands) {
+            if (hands && hands.length > 0) {
+                const hand = hands[0];
+                const tip = hand[8]; 
+                const tx = tip.x * canvasElement.width;
+                const ty = tip.y * canvasElement.height;
+                const base = hand[5];
+                const fingerLength = Math.hypot(tip.x - base.x, tip.y - base.y);
+                const pointing = isPointing(hand);
+
+                if (!pointing) {
+                    canChargeDeathBall = true;
+                }
+
+                if (pointing && canChargeDeathBall) {
+                    const isThrusting = fingerLength < 0.05; 
+                    const ballRadius = 20 + (chargeLevel * 0.3);
+                    const offsetY = -ballRadius;
+
+                    if (chargeLevel > (maxEnergy * 0.3) && isThrusting) {
+                        projectiles.push(new DeathBall(tx, ty + offsetY, chargeLevel));
+                        triggerImpactEffect();
+                        chargeLevel = 0;
+                        canChargeDeathBall = false;
+                    } else {
+                        chargeLevel = Math.min(maxEnergy, chargeLevel + 4.0);
+                        drawEnergyBall(tx, ty + offsetY, chargeLevel, true);
+                        addParticles(tx, ty + offsetY, '#ff0000', true);
+                    }
+                } else {
+                    chargeLevel = Math.max(0, chargeLevel - 1.0);
+                }
+            } else {
+                chargeLevel = Math.max(0, chargeLevel - 1.0);
+                canChargeDeathBall = true;
+            }
+        }
+
+        function addParticles(x, y, color, inward) {
+            for(let i=0; i<3; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const d = inward ? Math.random() * 100 + 50 : 0;
+                const p = new Particle(x + Math.cos(angle)*d, y + Math.sin(angle)*d, color, 0.2, 0.05);
+                if (inward) {
+                    p.speedX = (x - p.x) * 0.15;
+                    p.speedY = (y - p.y) * 0.15;
+                }
+                particles.push(p);
+            }
+        }
+
+        function drawEnergyBall(x, y, level, isDeath, alpha = 1.0) {
+            const radius = 20 + (level * 0.3);
+            canvasCtx.save();
+            canvasCtx.globalAlpha = alpha;
+            canvasCtx.shadowBlur = isDeath ? 40 + (level / 5) : 30 + (level / 10);
+            canvasCtx.shadowColor = isDeath ? '#ff0000' : '#00ffff';
+            const grad = canvasCtx.createRadialGradient(x, y, 0, x, y, radius);
+            
+            if (isDeath) {
+                grad.addColorStop(0, '#000');
+                grad.addColorStop(0.3, '#300000');
+                grad.addColorStop(0.5, '#b91c1c');
+                grad.addColorStop(0.8, '#ff0000');
+                grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            } else {
+                grad.addColorStop(0, '#fff');
+                grad.addColorStop(0.3, '#00ffff');
+                grad.addColorStop(1, 'rgba(0, 50, 255, 0)');
+            }
+
+            canvasCtx.fillStyle = grad;
+            canvasCtx.beginPath();
+            const drawRadius = radius * 2.5; 
+            canvasCtx.arc(x, y, drawRadius, 0, Math.PI * 2);
+            canvasCtx.fill();
+
+            if (isDeath) {
+                canvasCtx.strokeStyle = 'rgba(255, 50, 50, 0.6)';
+                canvasCtx.lineWidth = 3;
+                for(let i=0; i<3; i++) {
+                   canvasCtx.beginPath();
+                   canvasCtx.arc(x, y, radius * (0.2 + i * 0.3), Math.random()*Math.PI, Math.random()*Math.PI*2);
+                   canvasCtx.stroke();
+                }
+            }
+            canvasCtx.restore();
+        }
+
+        function drawBeam(x, y, level) {
+            const beamWidth = 40 + (level * 0.4);
+            canvasCtx.save();
+            canvasCtx.shadowBlur = 50;
+            canvasCtx.shadowColor = '#00ffff';
+            const beamGrad = canvasCtx.createLinearGradient(x, y, x, 0);
+            beamGrad.addColorStop(0, '#fff');
+            beamGrad.addColorStop(0.1, '#00ffff');
+            beamGrad.addColorStop(0.6, 'rgba(0, 100, 255, 0.7)');
+            beamGrad.addColorStop(1, 'rgba(0, 0, 150, 0)');
+            canvasCtx.fillStyle = beamGrad;
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(x - beamWidth * 0.5, y);
+            canvasCtx.lineTo(x + beamWidth * 0.5, y);
+            canvasCtx.lineTo(x + beamWidth * 6, 0);
+            canvasCtx.lineTo(x - beamWidth * 6, 0);
+            canvasCtx.closePath();
+            canvasCtx.fill();
+            canvasCtx.fillStyle = '#fff';
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, beamWidth * 0.8, 0, Math.PI * 2);
+            canvasCtx.fill();
+            canvasCtx.restore();
+        }
+
+        const handsPipe = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        handsPipe.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        handsPipe.onResults(handleResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await handsPipe.send({image: videoElement});
+            },
+            width: 1280, height: 720
+        });
+
+        camera.start();
+    </script>
+</body>
+</html>
